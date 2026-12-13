@@ -1,0 +1,8 @@
+{
+  "consecutive_online": 2,
+  "consecutive_offline": 2,
+  "hook_cooldown": 300,
+  "failure_budget": 3,
+  "lock_path": "~/.local/state/macos-roaming-resilience/guardian.lock",
+  "state_path": "~/.local/state/macos-roaming-resilience/guardian.json"
+}

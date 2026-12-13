@@ -1,0 +1,8 @@
+# macOS Roaming Resilience
+
+Purpose: portable, standard-library-only Python tools for unreliable roaming networks.
+Install: `python -m pip install -e .`
+Commands: `net-retry-run`, `reconnect-guardian`, `resume-supervisor`, `lid-nosleep`.
+Modules: probe, retry, guardian, resume, power, cli.
+Safety: durable atomic journals, advisory locks, bounded retries, dry-run support, no telemetry.
+Tests: `python3 -m unittest discover -s tests -v`.

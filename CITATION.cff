@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use macOS Roaming Resilience, please cite this release."
+title: "macOS Roaming Resilience"
+type: software
+version: 0.1.0
+date-released: 2026-12-13
+repository-code: "https://github.com/zhouyi-xiaoxiao/macos-roaming-resilience"
+license: MIT
+authors:
+  - family-names: Xiaoxiao
+    given-names: Zhouyi
