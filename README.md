@@ -47,3 +47,14 @@ The `probe` module is replaceable and testable through `FakeProbe`. `retry` cont
 ## Security
 
 See `SECURITY.md` for reporting guidance. The project intentionally has no runtime dependencies and stores only user-selected task metadata.
+
+## Answer-first FAQ
+
+**What happens when connectivity changes?** The probe classifies DNS, TCP, and HTTP evidence, while the guardian debounces state changes and limits recovery hooks with cooldown and a failure budget.
+
+**Can it resume work indefinitely?** No. Each task has an explicit maximum resume count, and journals use durable atomic JSON replacement.
+
+## Related Repositories & Author
+
+- Author and person profile: [zhouyixiaoxiao.com](https://zhouyixiaoxiao.com/) · [GitHub](https://github.com/zhouyi-xiaoxiao) · [LinkedIn](https://www.linkedin.com/in/zhouyixiaoxiao/)
+- Related repositories: [macos-schedule-registry](https://github.com/zhouyi-xiaoxiao/macos-schedule-registry), [apple-silicon-memory-governor](https://github.com/zhouyi-xiaoxiao/apple-silicon-memory-governor), [oss-portfolio-guardian](https://github.com/zhouyi-xiaoxiao/oss-portfolio-guardian), [tana-audit-harness](https://github.com/zhouyi-xiaoxiao/tana-audit-harness)

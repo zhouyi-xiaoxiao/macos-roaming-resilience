@@ -1,11 +1,25 @@
 cff-version: 1.2.0
-message: "If you use macOS Roaming Resilience, please cite this release."
 title: "macOS Roaming Resilience"
+message: "If you use macOS Roaming Resilience, please cite this release."
 type: software
+abstract: "A portable, standard-library-only Python toolkit for changing-network resilience, combining transient-command retries, DNS/TCP/HTTP connectivity probing, debounced recovery hooks, durable task resume journals, and safe caffeinate argv handling."
+authors:
+  - family-names: Zhouyi
+    given-names: Xiaoxiao
+    affiliation: University of Bristol
+    website: https://zhouyixiaoxiao.com/
 version: 0.1.0
 date-released: 2026-12-13
-repository-code: "https://github.com/zhouyi-xiaoxiao/macos-roaming-resilience"
 license: MIT
-authors:
-  - family-names: Xiaoxiao
-    given-names: Zhouyi
+repository-code: "https://github.com/zhouyi-xiaoxiao/macos-roaming-resilience"
+url: "https://github.com/zhouyi-xiaoxiao/macos-roaming-resilience"
+keywords:
+  - macOS
+  - network resilience
+  - Wi-Fi roaming
+  - retries
+  - connectivity probes
+  - launch recovery
+  - durable checkpoints
+  - caffeinate
+  - Python
