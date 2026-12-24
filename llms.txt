@@ -5,19 +5,22 @@
 ## Repository and commands
 
 - Code: https://github.com/zhouyi-xiaoxiao/macos-roaming-resilience
-- Python 3.9+ stdlib only. Install with `pip install -e .`.
+- Python 3.9+ stdlib only. Install with `pip install .`.
 - `net-retry-run --attempts N -- COMMAND` retries transient failures and preserves output.
-- `reconnect-guardian --dry-run` combines DNS, TCP, HTTP, reporting `offline`, `inet_only`, or `online`.
-- `resume-supervisor --journal PATH register|status|reconcile|resume` manages bounded task records.
+- `reconnect-guardian [--watch] [--on-recover 'COMMAND']` reports `offline`, `inet_only` or `online`, and runs the command once after an outage. `--dry-run` runs nothing and writes nothing.
+- `resume-supervisor --journal PATH register TASK -- COMMAND...` saves a command; `resume TASK` runs it; `status` and `reconcile` inspect and repair the records.
 - `lid-nosleep --dry-run` validates flags and prints the `caffeinate` argv without executing it.
 
 ## Behavior and safety
 
-`probe` provides real and fake probes. `retry` provides bounded jittered retries, subprocess execution, and command redaction. `guardian` uses atomic state, an advisory lock, debouncing, cooldown, and a hook budget. `resume` uses atomic journals and stale-record recovery. `power` validates unique `dimsu` flags. No third-party dependencies or telemetry. Review hooks before enabling.
+- Commands are started from an argument list, without a shell. Arguments are stored in the journal in plain text; pass secrets through the environment.
+- `resume` exits 0 on success, 1 if the command failed, 2 if nothing was started, 3 if the journal is unusable. A task without a command is an error.
+- Only one process can run a task at a time. After a crash a task may run again, so commands should be repeatable.
+- Damaged journals and state files are renamed, not overwritten. No third-party dependencies or telemetry.
 
 ## Code and tests
 
-Modules: `probe`, `retry`, `guardian`, `resume`, `power`, `cli`. Run `python3 -m unittest discover -s tests -v`.
+Modules: `probe`, `retry`, `guardian`, `resume`, `process`, `files`, `power`, `cli`. Run `python3 -m unittest discover -s tests -v`.
 
 ## Author
 
