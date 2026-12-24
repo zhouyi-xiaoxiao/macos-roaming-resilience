@@ -113,8 +113,10 @@ How `--on-recover` behaves:
   a working network is not a recovery. Starting offline or behind a captive portal and then getting
   through is one.
 - It is split into arguments and started directly. There is no shell, so `&&`, `|`, `$VAR` and `~`
-  do not work; put such steps in a script. The program must be on the `PATH` or be given with its
-  path, which is checked at the start. Nothing received from the network is passed to it.
+  do not work; put such steps in a script. A lone `|` or `&&` is refused even in quotes; if the program
+  needs one as an argument, use `on_recover` in the config file. The program must be on the `PATH` or
+  be given with its path, which is checked at the start. Nothing received from the network is passed
+  to it.
 - Two starts are at least `--cooldown` seconds apart (default 300). A recovery inside that time
   waits; it is not dropped. Several of them share one run.
 - An exit code other than 0 is a failure. The command is tried again after the cooldown, until it has
@@ -131,7 +133,8 @@ How `--on-recover` behaves:
 
 A single poll exits with 0 even when the network is down; the output has the state. It exits with 1 if
 the recovery command failed or was given up on, with 2 for bad settings, with 3 if another guardian
-holds the lock or the state file cannot be read or written, and with 128 + n after signal n.
+holds the lock or the state file cannot be read or written, and with 128 + n after signal n. If the
+command ran but the state could not be saved, the message says so.
 
 A damaged state file does not change the exit code. It is renamed to `guardian.json.corrupt-<time>`,
 a note goes to standard error, and the guardian starts again at `unknown`. A recovery that was still
@@ -162,7 +165,7 @@ The command's output is passed through, and the final record goes to standard er
 
 To run a finished task again, to change its command, or to go on after the last allowed start,
 register it again with `--replace`. `status` prints the journal. `reconcile` marks runs that died as
-`interrupted`; `resume` does that by itself for the task it is given.
+`interrupted`; `resume` does that by itself for the task it is given, if it has starts left.
 
 | Exit code | Meaning |
 | --- | --- |

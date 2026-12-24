@@ -93,6 +93,7 @@ class NetworkGuardian:
         self.config = config
         self.clock = clock
         self.last_action = "none"
+        self._ran = False  # whether the hooks were started in the last poll
         self.notices: list[str] = []
         self._clear()
         with contextlib.suppress(OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
@@ -199,6 +200,7 @@ class NetworkGuardian:
 
     def _run_due_hooks(self, result: ProbeResult, dry_run: bool) -> list[str]:
         self.last_action = "none"
+        self._ran = False
         if self._running is not None:
             lock_path = self.state_path.with_name(self._running)
             if run_is_alive(lock_path):
@@ -226,6 +228,10 @@ class NetworkGuardian:
             self.last_action = "would-run"
             self._pending = False
             return []
+        if any(isinstance(hook, CommandHook) and hook.stop is not None and hook.stop.signum is not None for hook in self.hooks):
+            # Asked to stop during the check. Nothing is started, so the cooldown does not begin either.
+            self.last_action = "stopped"
+            return ["stopped before it started"]
         return self._run_hooks(result, now)
 
     def _run_hooks(self, result: ProbeResult, now: float) -> list[str]:
@@ -237,6 +243,7 @@ class NetworkGuardian:
         try:
             # Saved before anything runs, so a crash from here on is noticed next time.
             self._save_state()
+            self._ran = True
             for hook in self.hooks:
                 try:
                     if isinstance(hook, CommandHook):
@@ -276,7 +283,13 @@ class NetworkGuardian:
         self._hooks_used = self._hooks_used or bool(self.hooks)
         hooks = self._run_due_hooks(result, dry_run)
         if not dry_run:
-            self._save_state()
+            try:
+                self._save_state()
+            except OSError as exc:
+                if not self._ran:
+                    raise
+                raise RuntimeError("the recovery action was run ({}), but the state could not be saved, so it may run "
+                                   "again: {}".format(self.last_action, exc)) from exc
         return self.state, result, hooks
 
     def poll(self, *, dry_run: bool = False) -> tuple[NetworkState, ProbeResult, list[str]]:

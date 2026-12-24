@@ -1,10 +1,13 @@
 import tests
+import os
+import signal
 import tempfile
 import unittest
 from pathlib import Path
 
-from macos_roaming_resilience.guardian import GuardianConfig, NetworkGuardian, NetworkState
+from macos_roaming_resilience.guardian import CommandHook, GuardianConfig, NetworkGuardian, NetworkState
 from macos_roaming_resilience.probe import FakeProbe, ProbeResult
+from macos_roaming_resilience.process import StopSignals
 
 
 ONLINE = ProbeResult(dns_ok=True, tcp_ok=True, http_ok=True)
@@ -96,3 +99,40 @@ class GuardianTests(unittest.TestCase):
         second = NetworkGuardian(FakeProbe([ONLINE]), config=first.config)
         first.poll()
         self.assertEqual(second.poll()[0], NetworkState.ONLINE)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    def test_unsaved_state_says_that_the_action_ran(self):
+        def lock_folder(_result):
+            os.chmod(self.tmp.name, 0o500)
+        guardian, _ = self.make([OFFLINE, ONLINE], hooks=[lock_folder], consecutive_online=1, consecutive_offline=1)
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(os.chmod, self.tmp.name, 0o700)
+        guardian.poll()
+        with self.assertRaisesRegex(RuntimeError, r"was run \(succeeded\)"):
+            guardian.poll()
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    def test_unsaved_state_does_not_claim_a_run_that_did_not_happen(self):
+        def crash(_result): raise KeyboardInterrupt
+        guardian, _ = self.make([OFFLINE, ONLINE], hooks=[crash], consecutive_online=1, consecutive_offline=1, failure_budget=1)
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(os.chmod, self.tmp.name, 0o700)
+        guardian.poll()
+        with self.assertRaises(KeyboardInterrupt): guardian.poll()
+        os.chmod(self.tmp.name, 0o500)
+        with self.assertRaises(PermissionError):  # gives up on the lost run without starting anything
+            guardian.poll()
+
+    def test_stop_before_the_action_starts_does_not_use_the_cooldown(self):
+        stop = StopSignals()
+        stop.__enter__()
+        self.addCleanup(stop.__exit__)
+        hook = CommandHook(["true"], stop=stop)
+        guardian, _ = self.make([OFFLINE, ONLINE], hooks=[hook], consecutive_online=1, consecutive_offline=1, hook_cooldown=300)
+        guardian.poll()
+        stop.signum = signal.SIGTERM  # arrived during the check
+        guardian.poll()
+        self.assertEqual(guardian.last_action, "stopped")
+        stop.signum = None
+        guardian.poll()
+        self.assertEqual(guardian.last_action, "succeeded")
