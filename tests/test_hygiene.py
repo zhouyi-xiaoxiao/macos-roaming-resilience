@@ -52,7 +52,7 @@ class HygieneTests(unittest.TestCase):
 
     def test_citation_has_required_fields(self):
         text = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
-        for field in ("cff-version: 1.2.0", "title:", "version: 0.1.0", "license: MIT", "authors:"):
+        for field in ("cff-version: 1.2.0", "title:", "version: 0.2.0", "license: MIT", "authors:"):
             self.assertIn(field, text)
 
     def test_example_is_valid_json(self):

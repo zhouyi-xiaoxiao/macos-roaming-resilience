@@ -74,7 +74,7 @@ def sanitized_command(command: Iterable[str]) -> list[str]:
     """Redact common secret-bearing command-line values for journal/log use."""
     out: list[str] = []
     secret = re.compile(r"(?i)(?:api[_-]?key|token|secret|password|authorization)=")
-    token = re.compile(r"\b(?:sk|ghp|xoxb)-[A-Za-z0-9_-]{12,}\b")
+    token = re.compile(r"\b(?:(?:sk|ghp|xoxb)-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}")
     for item in command:
         text = os.fspath(item)
         out.append("<redacted>" if secret.search(text) or token.search(text) else text)

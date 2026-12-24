@@ -69,3 +69,30 @@ class GuardianTests(unittest.TestCase):
         with guardian.instance_lock():
             with self.assertRaises(RuntimeError):
                 with guardian.instance_lock(): pass
+
+    def test_clock_set_back_does_not_block_the_action(self):
+        calls = []
+        guardian, now = self.make([OFFLINE, ONLINE, OFFLINE, ONLINE], hooks=[lambda _: calls.append(1)], consecutive_online=1, consecutive_offline=1, hook_cooldown=50)
+        guardian.poll(); guardian.poll()
+        now[0] = 5
+        guardian.poll(); guardian.poll()
+        self.assertEqual(calls, [1, 1])
+
+    def test_crash_during_the_action_is_noticed_and_counted(self):
+        def crash(_result): raise KeyboardInterrupt
+        guardian, now = self.make([OFFLINE, ONLINE], hooks=[crash], consecutive_online=1, consecutive_offline=1, hook_cooldown=10)
+        guardian.poll()
+        with self.assertRaises(KeyboardInterrupt): guardian.poll()
+        calls = []
+        later = NetworkGuardian(FakeProbe([ONLINE]), hooks=[lambda _: calls.append(1)], config=guardian.config, clock=lambda: now[0])
+        later.poll()
+        self.assertEqual((later.last_action, later._hook_failures, calls), ("cooldown", 1, []))
+        now[0] += 10
+        later.poll()
+        self.assertEqual((later.last_action, calls), ("succeeded", [1]))
+
+    def test_second_poller_sees_what_the_first_one_saved(self):
+        first, _ = self.make([ONLINE], consecutive_online=2)
+        second = NetworkGuardian(FakeProbe([ONLINE]), config=first.config)
+        first.poll()
+        self.assertEqual(second.poll()[0], NetworkState.ONLINE)

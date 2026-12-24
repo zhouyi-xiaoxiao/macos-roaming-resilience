@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from macos_roaming_resilience.resume import ResumeJournal, ResumeSupervisor, TaskState
+from macos_roaming_resilience.resume import JournalDamagedError, NotRunError, ResumeJournal, ResumeSupervisor, TaskState
 
 
 class ResumeTests(unittest.TestCase):
@@ -72,3 +72,52 @@ class ResumeTests(unittest.TestCase):
         first = self.supervisor.register("job", max_resumes=1)
         second = self.supervisor.register("job", max_resumes=9)
         self.assertEqual(first.to_dict(), second.to_dict())
+
+    def test_live_run_is_protected_whatever_the_record_says(self):
+        self.supervisor.register("job")
+        starts = []
+
+        def runner(_record):
+            starts.append(1)
+            self.clock_value[0] += 10000
+            self.assertEqual(self.supervisor.reconcile_stale(stale_after=1), [])
+            self.supervisor.mark("job", TaskState.INTERRUPTED)
+            with self.assertRaises(NotRunError):
+                self.supervisor.resume("job", runner)
+        self.assertEqual(self.supervisor.resume("job", runner).state, TaskState.SUCCEEDED)
+        self.assertEqual(starts, [1])
+
+    def test_checkpoint_saved_during_the_run_survives(self):
+        self.supervisor.register("job")
+        self.supervisor.resume("job", lambda _: self.supervisor.checkpoint("job", {"step": 9}))
+        self.assertEqual(self.journal.load()["job"].checkpoint, {"step": 9})
+
+    def test_interrupt_inside_a_runner_is_recorded(self):
+        self.supervisor.register("job")
+
+        def runner(_record):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.supervisor.resume("job", runner)
+        self.assertEqual(self.journal.load()["job"].state, TaskState.INTERRUPTED)
+        self.assertEqual([p.name for p in Path(self.tmp.name).glob("*.run-*")], [])
+
+    def test_save_does_not_replace_a_damaged_journal(self):
+        self.journal.path.write_text("{")
+        with self.assertRaises(JournalDamagedError) as cm:
+            self.journal.save({})
+        self.assertEqual(cm.exception.kept.read_text(), "{")
+
+    def test_lock_name_cannot_point_outside_the_journal_directory(self):
+        self.supervisor.register("job")
+        outside = Path(self.tmp.name) / "sub"
+        outside.mkdir()
+        victim = outside / "keep"
+        victim.write_text("x")
+        raw = json.loads(self.journal.path.read_text())
+        for bad in ({"run_lock": "sub/keep"}, {"run_lock": "keep"}, {"run_lock": "x.run-" + "0" * 32 + ".lock", "pid": 2 ** 70}):
+            raw["tasks"]["job"].update(state="running", **bad)
+            self.journal.path.write_text(json.dumps(raw))
+            with self.assertRaises(JournalDamagedError):
+                self.supervisor.reconcile_stale()
+        self.assertTrue(victim.exists())
