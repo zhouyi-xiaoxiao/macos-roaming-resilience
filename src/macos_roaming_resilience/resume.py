@@ -12,7 +12,7 @@ import time
 from typing import Callable, Optional, Sequence, Union
 
 from .files import set_aside, write_json
-from .process import CommandResult, RunLock, StopSignals, checked_run, run_command, run_is_alive
+from .process import CommandResult, RunLock, StopSignals, checked_lock_name, run_command, run_is_alive
 
 JOURNAL_VERSION = 1
 
@@ -30,9 +30,9 @@ class JournalDamagedError(JournalError):
 
 
 class NotRunError(RuntimeError):
-    """The task was not started. ``state`` is what the journal says about it."""
+    """The task was not started. ``state`` is its state, or None if it has no command to run."""
 
-    def __init__(self, message: str, state: "TaskState") -> None:
+    def __init__(self, message: str, state: Optional["TaskState"]) -> None:
         super().__init__(message)
         self.state = state
 
@@ -62,10 +62,8 @@ class TaskRecord:
     cwd: str = ""
     last_exit_code: Optional[int] = None
     last_duration: Optional[float] = None
-    # Set only while a run is in progress, or was when its supervisor died.
+    # Name of the lock file of a run that is in progress, or was when its supervisor died.
     run_lock: str = ""
-    pid: Optional[int] = None
-    pid_started: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {**dataclasses.asdict(self), "state": self.state.value}
@@ -76,7 +74,6 @@ class TaskRecord:
         if not isinstance(command, list) or not all(isinstance(part, str) for part in command):
             raise ValueError("command must be a list of strings")
         code, duration = data.get("last_exit_code"), data.get("last_duration")
-        run_lock, pid = checked_run(data["run_lock"], data.get("pid")) if data.get("run_lock") else ("", None)
         return cls(
             task_id=str(data.get("task_id", "")),
             state=TaskState(str(data.get("state", TaskState.PENDING.value))),
@@ -90,9 +87,7 @@ class TaskRecord:
             cwd=str(data.get("cwd") or ""),
             last_exit_code=None if code is None else int(code),
             last_duration=None if duration is None else float(duration),
-            run_lock=run_lock,
-            pid=pid,
-            pid_started=str(data.get("pid_started") or ""),
+            run_lock=checked_lock_name(data["run_lock"]) if data.get("run_lock") else "",
         )
 
 
@@ -100,7 +95,8 @@ class ResumeJournal:
     """JSON journal with atomic writes and advisory locking."""
 
     def __init__(self, path: Union[os.PathLike[str], str]) -> None:
-        self.path = pathlib.Path(path).expanduser()
+        # Resolved, so that a link to the journal leads to the same file and the same lock.
+        self.path = pathlib.Path(os.path.realpath(pathlib.Path(path).expanduser()))
         self.lock_path = self.path.with_name(self.path.name + ".lock")
 
     @contextlib.contextmanager
@@ -220,8 +216,10 @@ class ResumeSupervisor:
                 if argv and not same:
                     raise ValueError("task {!r} is already registered differently; use replace to overwrite it".format(task_id))
                 return existing
-            if existing is not None and self._may_be_running(existing):
-                raise ValueError("task {!r} is running and cannot be replaced".format(task_id))
+            if existing is not None:
+                if self._may_be_running(existing):
+                    raise ValueError("task {!r} is running and cannot be replaced".format(task_id))
+                self._forget_run(existing)
             tasks[task_id] = record
         return record
 
@@ -245,18 +243,21 @@ class ResumeSupervisor:
 
     def _is_dead(self, record: TaskRecord) -> bool:
         """True only when a run started by ``resume`` provably no longer exists."""
-        return bool(record.run_lock) and not run_is_alive(self._lock_path(record), record.pid, record.pid_started)
+        return bool(record.run_lock) and not run_is_alive(self._lock_path(record))
 
     def _may_be_running(self, record: TaskRecord) -> bool:
         return not self._is_dead(record) if record.run_lock else record.state == TaskState.RUNNING
 
-    def _mark_dead(self, record: TaskRecord, reason: str) -> None:
+    def _forget_run(self, record: TaskRecord) -> None:
         if record.run_lock:
             with contextlib.suppress(OSError):
                 os.unlink(self._lock_path(record))
+        record.run_lock = ""
+
+    def _mark_dead(self, record: TaskRecord, reason: str) -> None:
+        self._forget_run(record)
         record.state = TaskState.INTERRUPTED
         record.error = reason
-        record.run_lock, record.pid, record.pid_started = "", None, ""
         record.updated_at = self.clock()
 
     def reconcile_stale(self, *, stale_after: float = 300.0) -> list[str]:
@@ -283,13 +284,14 @@ class ResumeSupervisor:
         return [r for r in self.journal.load().values() if r.state in RESUMABLE and r.resume_count < r.max_resumes]
 
     def _check(self, record: TaskRecord, needs_command: bool) -> None:
+        if needs_command and not record.command:
+            # Checked before the state: 0.1.0 marked such tasks succeeded, but nothing had run.
+            raise NotRunError("task {!r} has no command; register it again with one and --replace".format(record.task_id), None)
         state = record.state
         if record.run_lock:  # whatever the state says, a run that is still alive wins
             state = TaskState.INTERRUPTED if self._is_dead(record) else TaskState.RUNNING
         if state not in RESUMABLE:
             raise NotRunError("task {!r} is not resumable: it is {}".format(record.task_id, state.value), state)
-        if needs_command and not record.command:
-            raise NotRunError("task {!r} has no command; register it again with one".format(record.task_id), state)
         if record.resume_count >= record.max_resumes:
             raise NotRunError("task {!r} reached its resume cap ({})".format(record.task_id, record.max_resumes), state)
 
@@ -331,8 +333,7 @@ class ResumeSupervisor:
         result = CommandResult(None, 0.0, "the run was aborted", 0)
         try:
             if runner is None:
-                result = run_command(record.command, cwd=record.cwd, lock=lock, stop=stop,
-                                     on_start=lambda pid, begun: self._note_pid(task_id, lock, pid, begun))
+                result = run_command(record.command, cwd=record.cwd, lock=lock, stop=stop)
             else:
                 try:
                     runner(record)
@@ -343,19 +344,12 @@ class ResumeSupervisor:
             final = self._finish(task_id, lock, result, is_command=runner is None)
         return final
 
-    def _note_pid(self, task_id: str, lock: RunLock, pid: int, started: str) -> None:
-        with self.journal.transaction() as tasks:
-            record = tasks.get(task_id)
-            if record is not None and record.run_lock == lock.path.name:
-                record.pid, record.pid_started = pid, started
-
     def _finish(self, task_id: str, lock: RunLock, result: CommandResult, *, is_command: bool) -> TaskRecord:
         try:
             with self.journal.transaction() as tasks:
                 record = tasks.get(task_id)
                 if record is None or record.run_lock != lock.path.name:
-                    raise JournalError("the record of task {!r} was changed by someone else during the run; "
-                                       "its result ({}) was not saved".format(task_id, result.error or "succeeded"))
+                    raise JournalError("its record was changed or removed during the run")
                 if result.stopped_by is not None:
                     record.state = TaskState.INTERRUPTED
                 else:
@@ -363,11 +357,11 @@ class ResumeSupervisor:
                 record.error = result.error
                 record.last_exit_code = result.returncode if is_command else None
                 record.last_duration = round(result.duration, 3)
-                record.run_lock, record.pid, record.pid_started = "", None, ""
+                record.run_lock = ""
                 record.updated_at = self.clock()
             return record
-        except OSError as exc:
-            raise JournalError("task {!r} was run ({}), but the result could not be saved: {}".format(
+        except (OSError, JournalError) as exc:
+            raise JournalError("the result of task {!r} ({}) could not be saved: {}".format(
                 task_id, result.error or "succeeded", exc)) from exc
         finally:
             lock.release()

@@ -1,8 +1,9 @@
 """A pretend network on 127.0.0.1, for the demo and the end-to-end tests.
 
 ``online`` answers 204, ``portal`` answers with a redirect to a login page the
-way a hotel network does, and ``offline`` refuses connections. Nothing here
-touches the real network settings.
+way a hotel network does, and ``offline`` accepts no connections. ``uploads``
+counts the POST requests that arrived while online. Nothing here touches the real
+network settings.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import threading
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     mode = "online"
+    uploads = 0
 
     def do_GET(self) -> None:
         if type(self).mode == "online":
@@ -24,6 +26,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "http://127.0.0.1/login")
             self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        if type(self).mode == "online":
+            type(self).uploads += 1
+        self.do_GET()
 
     def log_message(self, *_args) -> None:
         pass
@@ -54,6 +62,10 @@ class FakeNetwork:
     def __exit__(self, *_exc) -> None:
         self.set("offline")
         self._reserved.close()
+
+    @property
+    def uploads(self) -> int:
+        return self._handler.uploads
 
     def set(self, mode: str) -> None:
         if mode not in ("online", "portal", "offline"):

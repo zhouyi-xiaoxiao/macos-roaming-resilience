@@ -115,8 +115,8 @@ class ResumeTests(unittest.TestCase):
         victim = outside / "keep"
         victim.write_text("x")
         raw = json.loads(self.journal.path.read_text())
-        for bad in ({"run_lock": "sub/keep"}, {"run_lock": "keep"}, {"run_lock": "x.run-" + "0" * 32 + ".lock", "pid": 2 ** 70}):
-            raw["tasks"]["job"].update(state="running", **bad)
+        for bad in ("sub/keep", "keep", "../x.run-" + "0" * 32 + ".lock", 5):
+            raw["tasks"]["job"].update(state="running", run_lock=bad)
             self.journal.path.write_text(json.dumps(raw))
             with self.assertRaises(JournalDamagedError):
                 self.supervisor.reconcile_stale()

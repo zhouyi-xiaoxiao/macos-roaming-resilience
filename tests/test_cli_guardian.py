@@ -11,7 +11,9 @@ from pathlib import Path
 
 import tests
 from macos_roaming_resilience.cli import main
-from tests.helpers import PY, FakeNetwork, cli, kill_only, lines, popen, read_json, until, wait_for
+from tests.helpers import (
+    PY, ROOT, WAIT, FakeNetwork, child_pid, cli, cli_argv, kill_only, lines, popen, read_json, until, wait_for,
+)
 
 
 class GuardianCliCase(unittest.TestCase):
@@ -125,7 +127,8 @@ class SingleShotTests(GuardianCliCase):
         for bad in ({"consecutive_online": "2"}, {"nope": 1}, {"on_recover": "true"}, {"on_recover": []},
                     {"probe": {"nope": 1}}, {"probe": 3}, {"interval": "x"}, {"interval": 1e10},
                     {"probe": {"http_url": "http://127.0.0.1:99999/"}}, {"probe": {"http_url": "ftp://x/"}},
-                    {"probe": {"dns_host": "a..b"}}, {"probe": {"tcp_port": 0}}):
+                    {"probe": {"dns_host": "a..b"}}, {"probe": {"dns_host": ""}}, {"probe": {"tcp_port": 0}},
+                    {"probe": {"http_statuses": "204"}}, {"probe": {"http_statuses": []}}):
             path = self.net.write_config(self.dir, **bad)
             self.assertEqual(cli("reconnect-guardian", "--config", path).returncode, 2, bad)
         self.assertFalse((self.dir / "guardian.json").exists())
@@ -133,8 +136,8 @@ class SingleShotTests(GuardianCliCase):
     def test_damaged_state_file_is_kept(self):
         self.net.set("online")
         lock = "guardian.json.run-" + "0" * 32 + ".lock"
-        for content in ("{oops", "[" * 200000, json.dumps({"running_action": {"lock": lock, "pid": 2 ** 70}}),
-                        json.dumps({"running_action": {"lock": "guardian_config.json"}})):
+        for content in ("{oops", "[" * 200000, json.dumps({"running_action": lock, "online_streak": "x"}),
+                        json.dumps({"running_action": "guardian_config.json"})):
             (self.dir / "guardian.json").write_text(content)
             result = cli("reconnect-guardian", "--config", self.config)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -168,30 +171,35 @@ class WatchTests(GuardianCliCase):
         self.net.set(mode)
         wait_for(lambda: self.state().get("state") == expected, expected)
 
-    def test_full_outage_runs_the_registered_job_once(self):
+    def test_job_that_failed_in_the_outage_runs_again_once(self):
         """online -> offline -> captive portal -> online, with the real resume command as the action."""
         journal = self.dir / "tasks.json"
-        code = "open({!r},'a').write('job\\n')".format(str(self.out))
-        self.assertEqual(cli("resume-supervisor", "--journal", journal, "register", "job", "--", PY, "-c", code).returncode, 0)
-        action = " ".join(shlex.quote(str(p)) for p in [
-            PY, "-m", "macos_roaming_resilience.cli", "resume-supervisor", "--journal", journal, "resume", "job"])
+        job = ["resume-supervisor", "--journal", journal, "resume", "job"]
+
+        def task():
+            record = read_json(journal)["tasks"]["job"]
+            return record["state"], record["resume_count"]
+        registered = cli("resume-supervisor", "--journal", journal, "register", "job", "--",
+                         PY, ROOT / "examples" / "upload.py", "127.0.0.1:{}".format(self.net.port))
+        self.assertEqual(registered.returncode, 0, registered.stderr)
         self.net.set("online")
-        proc = self.watch("--on-recover", action)
+        proc = self.watch("--on-recover", " ".join(shlex.quote(p) for p in cli_argv(*job)))
         self.go("online", "online")
-        self.assertEqual(lines(self.out), [])
+        self.assertEqual(task(), ("pending", 0))
         self.go("offline", "offline")
+        self.assertEqual(cli(*job).returncode, 1)
         self.go("portal", "inet_only")
-        self.assertEqual(lines(self.out), [])
+        self.assertEqual(task(), ("failed", 1))
         self.go("online", "online")
         wait_for(lambda: self.state().get("recovery_pending") is False, "the action to finish")
         stamp = self.state()["saved_at"]
         wait_for(lambda: self.state().get("saved_at", 0) > stamp + 0.5, "several more polls")
         proc.send_signal(signal.SIGTERM)
-        out, err = proc.communicate(timeout=60)
+        out, err = proc.communicate(timeout=WAIT)
         self.assertEqual(proc.returncode, 0, err)
-        self.assertEqual(lines(self.out), ["job"])
-        self.assertEqual(read_json(journal)["tasks"]["job"]["state"], "succeeded")
-        events = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(task(), ("succeeded", 2))
+        self.assertEqual(self.net.uploads, 1)
+        events = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
         self.assertEqual([e["state"] for e in events], ["unknown", "online", "offline", "inet_only", "online"])
         self.assertEqual([e["action"] for e in events], ["none"] * 4 + ["succeeded"])
 
@@ -202,7 +210,7 @@ class WatchTests(GuardianCliCase):
             proc = self.watch("--interval", "3600")
             wait_for(self.state, "first poll")
             proc.send_signal(sig)
-            _out, err = proc.communicate(timeout=60)
+            _out, err = proc.communicate(timeout=WAIT)
             self.assertEqual((proc.returncode, err), (0, ""))
 
     def test_second_guardian_is_refused(self):
@@ -218,17 +226,17 @@ class WatchTests(GuardianCliCase):
         proc = self.watch("--on-recover", action)
         self.go("offline", "offline")
         self.net.set("online")
-        wait_for(lambda: lines(self.out) and (self.state().get("running_action") or {}).get("pid"), "the action to start")
+        self.child = wait_for(lambda: lines(self.out) and child_pid(self.dir / (self.state().get("running_action") or "none")),
+                              "the action to start")
         return proc, action
 
     def test_sigterm_during_the_action_stops_it_and_keeps_it_due(self):
         proc, action = self.start_action("time.sleep(300)")
-        child = self.state()["running_action"]["pid"]
         proc.send_signal(signal.SIGTERM)
-        proc.communicate(timeout=60)
+        proc.communicate(timeout=WAIT)
         self.assertEqual(proc.returncode, 0)
         with self.assertRaises(ProcessLookupError):
-            os.kill(child, 0)
+            os.kill(self.child, 0)
         self.assertTrue(self.state()["recovery_pending"])
         self.poll("--on-recover", self.append(), mode="online")
         self.assertEqual(self.poll("--on-recover", self.append())["state"], "online")
@@ -248,7 +256,7 @@ class WatchTests(GuardianCliCase):
         self.assertEqual(json.loads(proc.stdout.readline())["state"], "unknown")
         self.assertEqual(json.loads(proc.stdout.readline())["state"], "online")
         proc.send_signal(signal.SIGTERM)
-        proc.communicate(timeout=60)
+        proc.communicate(timeout=WAIT)
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["guardian_config.json"])
 
 

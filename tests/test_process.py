@@ -1,13 +1,16 @@
 """Starting, stopping and recognising child processes."""
 import os
+import signal
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import tests
 from macos_roaming_resilience.process import RunLock, process_started, run_command, run_is_alive
-from tests.helpers import PY, wait_for
+from tests.helpers import PY, gone, wait_for
 
 
 class ProcessTests(unittest.TestCase):
@@ -25,40 +28,53 @@ class ProcessTests(unittest.TestCase):
         self.assertIn("timed out", result.error)
         if pid_file.exists() and pid_file.read_text():
             pid = int(pid_file.read_text())
-
-            def gone():
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    return True
-                return False
-            wait_for(gone, "the child to end")
+            wait_for(lambda: gone(pid), "the child to end")
 
     def test_lock_is_held_until_released(self):
         lock = RunLock.beside(self.dir / "x")
-        self.assertTrue(run_is_alive(lock.path, None, ""))
+        self.assertTrue(run_is_alive(lock.path))
         lock.release()
-        self.assertFalse(run_is_alive(lock.path, None, ""))
+        self.assertFalse(run_is_alive(lock.path))
 
-    def test_reused_pid_is_not_mistaken_for_the_old_run(self):
-        missing = self.dir / "none"
-        started = process_started(os.getpid())
-        self.assertTrue(started)
-        self.assertTrue(run_is_alive(missing, os.getpid(), started))
-        self.assertFalse(run_is_alive(missing, os.getpid(), "Thu Jan  1 00:00:00 1970"))
+    def test_command_starts_with_its_id_in_the_lock_file(self):
+        class SlowParent(subprocess.Popen):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                time.sleep(0.5)  # it could also have been killed here
 
-    def test_program_that_closes_inherited_files_is_still_seen(self):
         lock = RunLock.beside(self.dir / "x")
-        seen = []
+        self.addCleanup(lock.release)
+        with mock.patch("subprocess.Popen", SlowParent):
+            result = run_command(["sh", "-c", 'read -r pid < "$1" && [ "$pid" = "$$" ]', "sh", str(lock.path)], lock=lock)
+        self.assertEqual(result.error, "")
 
-        def on_start(pid, started):
-            time.sleep(1)
-            os.close(lock.fd)
-            seen.append(run_is_alive(lock.path, pid, started))
-            lock.fd = os.open(os.devnull, os.O_RDONLY)
-        run_command([PY, "-c", "import os,time; os.closerange(3, 50); time.sleep(4)"], lock=lock, on_start=on_start)
-        self.assertEqual(seen, [True])
-        self.assertFalse(run_is_alive(lock.path, None, ""))
+    def test_command_is_not_started_when_its_id_cannot_be_written(self):
+        lock = RunLock.beside(self.dir / "x")
+        self.addCleanup(lock.release)
+        with mock.patch.object(RunLock, "note_own_pid", side_effect=OSError("disk full")):
+            result = run_command(["touch", str(self.dir / "ran")], lock=lock)
+        self.assertIn("could not start", result.error)
+        self.assertFalse((self.dir / "ran").exists())
+
+    def test_command_is_refused_when_its_exit_code_would_be_lost(self):
+        """With SIGCHLD ignored, Python reports 0 for every child."""
+        self.addCleanup(signal.signal, signal.SIGCHLD, signal.signal(signal.SIGCHLD, signal.SIG_IGN))
+        result = run_command(["touch", str(self.dir / "ran")])
+        self.assertFalse(result.ok)
+        self.assertIn("could not start", result.error)
+        self.assertFalse((self.dir / "ran").exists())
+
+    def test_what_a_lock_file_without_a_holder_says(self):
+        started = process_started(os.getpid())
+        self.assertLess(abs(started - time.time()), 3600)
+        me = "{}\n".format(os.getpid())
+        # Two calls of ps for one process can differ by a second when the clock is being adjusted.
+        for noted, alive in ((me + "{}\n".format(started), True), (me + "{}\n".format(started + 1), True),
+                             (me + "{}\n".format(started - 60), False), (me, True), (me + "\n", True),
+                             ("", False), ("0\n", False), ("junk\n", False), ("9" * 30 + "\n", False)):
+            path = self.dir / "x"
+            path.write_text(noted, encoding="ascii")
+            self.assertEqual(run_is_alive(path), alive, noted)
 
 
 if __name__ == "__main__":

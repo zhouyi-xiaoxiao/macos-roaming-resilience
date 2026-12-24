@@ -7,6 +7,7 @@ import json
 import pathlib
 import shlex
 import shutil
+import signal
 import sys
 import time
 import urllib.parse
@@ -76,9 +77,12 @@ def _build_probe(settings: object, timeout: float) -> ConnectivityProbe:
     for port in (probe.tcp_port, url.port or 80):
         if not 0 < port < 65536:
             raise ValueError("port out of range: {}".format(port))
-    for host in (probe.dns_host, probe.tcp_host, url.hostname):
-        if host is not None:
-            host.encode("idna")  # what the resolver will do; raises ValueError for a malformed name
+    if probe.dns_host == "" or not probe.tcp_host:
+        raise ValueError("a host name is empty; null for dns_host skips the DNS check")
+    for host in filter(None, (probe.dns_host, probe.tcp_host, url.hostname)):
+        host.encode("idna")  # what the resolver will do; raises ValueError for a malformed name
+    if not probe.http_statuses or not all(100 <= code < 600 for code in probe.http_statuses):
+        raise ValueError("http_statuses must be a list of HTTP status codes")
     return probe
 
 
@@ -251,7 +255,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     guardian = subs.add_parser("reconnect-guardian", help="report connectivity and run a command after an outage")
     guardian.add_argument("--config", type=pathlib.Path, help="JSON config file")
-    guardian.add_argument("--timeout", type=float, default=3.0, help="seconds allowed for each network check")
+    guardian.add_argument("--timeout", type=float, default=3.0,
+                          help="limit in seconds for connecting and for each reply (default 3); DNS uses the system's own limit")
     guardian.add_argument("--watch", action="store_true", help="keep polling until SIGTERM, SIGINT or SIGHUP")
     guardian.add_argument("--interval", type=float, help="seconds between polls with --watch (default 30)")
     guardian.add_argument("--on-recover", metavar="COMMAND", help="run this once after an outage ends; split into arguments, no shell")
@@ -294,6 +299,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    # Our parent may have ignored it, and then exit codes can get lost; see run_command.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     argv = list(sys.argv[1:] if argv is None else argv)
     command = None
     if argv[:1] == ["resume-supervisor"] and "--" in argv:

@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,7 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import tests
-from tests.helpers import PY, cli, kill_only, lines, popen, read_json, until, wait_for
+from tests.helpers import (
+    PY, WAIT, child_pid, cli, cli_argv, cli_env, gone, kill_only, lines, popen, read_json, until, wait_for,
+)
 
 
 class ResumeCliTests(unittest.TestCase):
@@ -26,8 +29,11 @@ class ResumeCliTests(unittest.TestCase):
     def task(self, name="job"):
         return read_json(self.journal)["tasks"][name]
 
-    def append(self, text="ran", then=""):
-        return [PY, "-c", "import sys,os,time\nopen({!r},'a').write({!r}+'\\n')\n{}".format(str(self.out), text, then)]
+    def append(self, text="ran", then="", first=""):
+        return [PY, "-c", "import sys,os,time\n{}\nopen({!r},'a').write({!r}+'\\n')\n{}".format(first, str(self.out), text, then)]
+
+    def child(self):
+        return child_pid(self.dir / (self.task()["run_lock"] or "none"))
 
     def register(self, command, *options, name="job", **kwargs):
         result = self.rs("register", name, *options, "--", *command, **kwargs)
@@ -68,6 +74,13 @@ class ResumeCliTests(unittest.TestCase):
         self.register([PY, "-c", "import os,signal; os.kill(os.getpid(), signal.SIGKILL)"])
         self.assertEqual(self.rs("resume", "job").returncode, 1)
         self.assertEqual((self.task()["state"], self.task()["last_exit_code"]), ("failed", -9))
+
+    def test_exit_code_is_known_even_if_our_parent_ignored_sigchld(self):
+        self.register([PY, "-c", "raise SystemExit(4)"])
+        proc = subprocess.run(cli_argv("resume-supervisor", "--journal", self.journal, "resume", "job"), env=cli_env(),
+                              stderr=subprocess.DEVNULL, preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual((self.task()["state"], self.task()["last_exit_code"]), ("failed", 4))
 
     def test_missing_program_and_missing_directory_are_failures(self):
         self.register(["/nonexistent/program"])
@@ -118,12 +131,18 @@ class ResumeCliTests(unittest.TestCase):
         folder.mkdir()
         self.journal = folder / "tasks.json"
         self.addCleanup(folder.chmod, 0o700)
-        wait = ("import json\nwhile not json.load(open({!r}))['tasks']['job'].get('pid'): time.sleep(0.02)\n"
-                "time.sleep(0.5)\nos.chmod({!r}, 0o500)").format(str(self.journal), str(folder))
-        self.register(self.append(then=wait))
+        self.register(self.append(then="os.chmod({!r}, 0o500)".format(str(folder))))
         result = self.rs("resume", "job")
         self.assertEqual(result.returncode, 3)
-        self.assertIn("was run (succeeded)", result.stderr)
+        self.assertIn("(succeeded) could not be saved", result.stderr)
+
+    def test_journal_changed_during_the_run_says_that_the_command_ran(self):
+        for change, reason in (("open({!r},'w').write('x')", "damaged"), ("os.unlink({!r})", "changed")):
+            self.register(self.append(then=change.format(str(self.journal))))
+            result = self.rs("resume", "job")
+            self.assertEqual(result.returncode, 3)
+            self.assertIn("(succeeded) could not be saved", result.stderr)
+            self.assertIn(reason, result.stderr)
 
     # -- register ---------------------------------------------------------
 
@@ -147,6 +166,7 @@ class ResumeCliTests(unittest.TestCase):
                      ["job", "--cwd", self.dir / "none", "--", "true"], ["job", "--", ""]):
             self.assertEqual(self.rs("register", *args).returncode, 2, args)
         self.assertFalse(self.journal.exists())
+        self.assertEqual(cli("resume-supervisor", "--journal", "", "status", cwd=self.dir).returncode, 3)
 
     def test_secret_looking_arguments_are_refused(self):
         secret = "API_" + "TOKEN=abc123"
@@ -191,13 +211,19 @@ class ResumeCliTests(unittest.TestCase):
         self.assertEqual(self.rs("register", "x", "--", "true").returncode, 3)
         self.assertEqual(self.journal.read_text(), '{"version": 99, "tasks": {}}')
 
-    def test_journal_from_0_1_0_still_loads(self):
-        self.journal.write_text(json.dumps({"version": 1, "tasks": {"old": {
-            "task_id": "old", "state": "failed", "resume_count": 1, "max_resumes": 3, "checkpoint": {"s": 1},
-            "updated_at": 5.0, "error": "x", "metadata": {}}}}))
-        self.assertEqual(self.rs("status").returncode, 0)
-        self.assertEqual(self.rs("resume", "old").returncode, 2)
-        self.assertEqual(self.task("old")["checkpoint"], {"s": 1})
+    def test_task_from_0_1_0_is_an_error_even_if_marked_succeeded(self):
+        """0.1.0 marked tasks succeeded without running anything."""
+        for state in ("failed", "succeeded"):
+            self.journal.write_text(json.dumps({"version": 1, "tasks": {"old": {
+                "task_id": "old", "state": state, "resume_count": 1, "max_resumes": 3, "checkpoint": {"s": 1},
+                "updated_at": 5.0, "error": "", "metadata": {}}}}))
+            before = self.journal.read_bytes()
+            self.assertEqual(json.loads(self.rs("status").stdout)["old"]["checkpoint"], {"s": 1})
+            for options in ([], ["--if-needed"], ["--if-needed", "--dry-run"]):
+                result = self.rs("resume", "old", *options)
+                self.assertEqual((result.returncode, result.stdout), (2, ""), (state, options))
+                self.assertIn("no command", result.stderr)
+            self.assertEqual(self.journal.read_bytes(), before)
 
     # -- concurrency and crashes -----------------------------------------
 
@@ -206,11 +232,20 @@ class ResumeCliTests(unittest.TestCase):
         racers = [popen("resume-supervisor", "--journal", self.journal, "resume", "job") for _ in range(4)]
         codes = []
         for racer in racers:
-            racer.communicate(timeout=60)
+            racer.communicate(timeout=WAIT)
             codes.append(racer.returncode)
         self.assertEqual(sorted(codes), [0, 2, 2, 2])
         self.assertEqual(lines(self.out), ["ran"])
         self.assertEqual((self.task()["state"], self.task()["resume_count"]), ("succeeded", 1))
+
+    def test_a_link_to_the_journal_is_the_same_journal(self):
+        self.register(self.append())
+        link = self.dir / "link.json"
+        link.symlink_to(self.journal)
+        codes = [cli("resume-supervisor", "--journal", path, "resume", "job").returncode for path in (link, self.journal)]
+        self.assertEqual(codes, [0, 2])
+        self.assertEqual(lines(self.out), ["ran"])
+        self.assertTrue(link.is_symlink())
 
     def test_parallel_tasks_do_not_overwrite_each_other(self):
         names = ["t{}".format(i) for i in range(6)]
@@ -222,47 +257,57 @@ class ResumeCliTests(unittest.TestCase):
         self.assertEqual({k: v["state"] for k, v in read_json(self.journal)["tasks"].items()}, {n: "succeeded" for n in names})
         self.assertEqual(sorted(lines(self.out)), names)
 
-    def start_and_kill_supervisor(self):
+    def start_and_kill_supervisor(self, first=""):
         self.go = self.dir / "go"
-        self.register(self.append(then=until(self.go) + "open({!r},'a').write('end\\n')".format(str(self.out))))
+        self.register(self.append(then=until(self.go) + "open({!r},'a').write('end\\n')".format(str(self.out)), first=first))
         proc = popen("resume-supervisor", "--journal", self.journal, "resume", "job")
-        wait_for(lambda: lines(self.out) and self.task().get("pid"), "the task to start")
+        self.pid = wait_for(lambda: lines(self.out) and self.child(), "the task to start")
         kill_only(proc)
 
     def test_killed_supervisor_with_live_child_is_not_run_twice(self):
-        self.start_and_kill_supervisor()
+        # ssh, for one, closes the files it inherits, so the lock is gone and only the process id is left.
+        for first in ("", "os.closerange(3, 64)"):
+            with self.subTest(first=first):
+                self.check_live_child_is_left_alone(first)
+                for path in (self.out, self.go, self.journal):
+                    path.unlink()
+
+    def check_live_child_is_left_alone(self, first):
+        self.start_and_kill_supervisor(first)
         self.assertEqual(self.rs("resume", "job", "--if-needed").returncode, 2)
         self.assertEqual(json.loads(self.rs("reconcile", "--stale-after", "0").stdout), {"reconciled": []})
         self.assertEqual(self.task()["state"], "running")
         self.assertEqual(self.rs("register", "job", "--replace", "--", "true").returncode, 2)
         self.go.touch()
-        wait_for(lambda: len(lines(self.out)) == 2, "the orphan to end")
+        wait_for(lambda: gone(self.pid), "the orphan to end")
         self.assertEqual(lines(self.out), ["ran", "end"])
+        self.register(["true"], "--replace")
+        self.assertEqual(list(self.dir.glob("*.run-*")), [])
 
     def test_crashed_run_can_be_resumed_without_waiting(self):
         self.start_and_kill_supervisor()
-        os.killpg(self.task()["pid"], signal.SIGKILL)
+        os.killpg(self.pid, signal.SIGKILL)
         self.register(self.append("second"), "--replace", name="other")
         wait_for(lambda: json.loads(self.rs("reconcile").stdout)["reconciled"] == ["job"], "reconcile")
         self.assertEqual(self.task()["state"], "interrupted")
 
     def test_resume_itself_picks_up_a_dead_run(self):
         self.start_and_kill_supervisor()
-        os.killpg(self.task()["pid"], signal.SIGKILL)
+        os.killpg(self.pid, signal.SIGKILL)
+        wait_for(lambda: gone(self.pid), "the command to end")
         again = popen("resume-supervisor", "--journal", self.journal, "resume", "job")
         wait_for(lambda: lines(self.out) == ["ran", "ran"], "the second run")
         again.send_signal(signal.SIGTERM)
-        again.communicate(timeout=60)
+        again.communicate(timeout=WAIT)
         self.assertEqual(again.returncode, 143)
         self.assertEqual((self.task()["state"], self.task()["resume_count"]), ("interrupted", 2))
 
     def test_sigterm_stops_the_child_and_records_an_interruption(self):
         self.register(self.append(then="time.sleep(300)"))
         proc = popen("resume-supervisor", "--journal", self.journal, "resume", "job")
-        wait_for(lambda: lines(self.out) and self.task().get("pid"), "the task to start")
-        child = self.task()["pid"]
+        child = wait_for(lambda: lines(self.out) and self.child(), "the task to start")
         proc.send_signal(signal.SIGTERM)
-        proc.communicate(timeout=60)
+        proc.communicate(timeout=WAIT)
         self.assertEqual(proc.returncode, 143)
         self.assertEqual(self.task()["state"], "interrupted")
         with self.assertRaises(ProcessLookupError):

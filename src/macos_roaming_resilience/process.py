@@ -1,6 +1,7 @@
 """Run one command without a shell, and know later whether it is still alive."""
 from __future__ import annotations
 
+import calendar
 import contextlib
 import dataclasses
 import fcntl
@@ -13,7 +14,7 @@ import subprocess
 import threading
 import time
 import uuid
-from typing import Callable, Optional, Sequence
+from typing import Optional, Sequence
 
 STOP_GRACE = 10.0
 _LOCK_NAME = re.compile(r"[^/\0]+\.run-[0-9a-f]{32}\.lock")
@@ -61,7 +62,10 @@ class RunLock:
 
     The kernel drops the lock when the last holder is gone, so a supervisor that
     was killed cannot make a live child look finished, and a reboot cannot leave
-    a stale lock behind.
+    a stale lock behind. Some programs, ssh for one, close the files they inherit.
+    For their sake the file also has the child's process id and start time.
+    The child writes its id itself, before it becomes the command, so there is
+    no moment at which a killed supervisor leaves a command nobody knows about.
     """
 
     def __init__(self, path: pathlib.Path) -> None:
@@ -74,61 +78,63 @@ class RunLock:
         path.parent.mkdir(parents=True, exist_ok=True)
         return cls(path.with_name("{}.run-{}.lock".format(path.name, uuid.uuid4().hex)))
 
+    def note_own_pid(self) -> None:
+        os.write(self.fd, "{}\n".format(os.getpid()).encode("ascii"))
+
+    def note_start_time(self, pid: int) -> None:
+        os.write(self.fd, "{}\n".format(process_started(pid) or "").encode("ascii"))
+
     def release(self) -> None:
         with contextlib.suppress(OSError):
             os.unlink(self.path)
         os.close(self.fd)
 
 
-def checked_run(lock_name: object, pid: object) -> tuple[str, Optional[int]]:
-    """Validate what a file says about an earlier run; ValueError if we never wrote it."""
-    if not isinstance(lock_name, str) or not _LOCK_NAME.fullmatch(lock_name):
+def checked_lock_name(name: object) -> str:
+    """The lock file name of an earlier run, as read from disk. ValueError if we never wrote it."""
+    if not isinstance(name, str) or not _LOCK_NAME.fullmatch(name):
         raise ValueError("bad run lock name")
-    if pid is not None and (type(pid) is not int or not 0 < pid < 2 ** 31):
-        raise ValueError("bad process id")
-    return lock_name, pid
+    return name
 
 
-def _lock_is_held(path: pathlib.Path) -> bool:
+def process_started(pid: int) -> Optional[int]:
+    """When a process started, in seconds since 1970, or None when unknown."""
     try:
-        fd = os.open(path, os.O_RDWR)
+        done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, check=False)
+        return calendar.timegm(time.strptime(done.stdout.decode("ascii").strip(), "%a %b %d %H:%M:%S %Y"))
+    except (OSError, ValueError):
+        return None
+
+
+def run_is_alive(lock_path: pathlib.Path) -> bool:
+    """Is the run with this lock file still going, with or without its supervisor?"""
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
     except FileNotFoundError:
         return False
     try:
         # Shared, so that two processes checking at once do not mistake each other for the run.
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return False
+        noted = os.read(fd, 200).decode("ascii", "replace")
     except BlockingIOError:
         return True
     finally:
         os.close(fd)
-
-
-def process_started(pid: int) -> str:
-    """Start time of a process as ``ps`` prints it, or '' when unknown."""
+    first, _, second = noted.partition("\n")
     try:
-        done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, check=False)
-    except OSError:
-        return ""
-    return done.stdout.decode("ascii", "replace").strip()
-
-
-def run_is_alive(lock_path: pathlib.Path, pid: Optional[int], started: str) -> bool:
-    """Is an earlier run still going? The pid covers programs that close inherited files."""
-    if _lock_is_held(lock_path):
-        return True
-    if not pid:
-        return False
-    try:
+        pid, started = int(first), int(second.strip() or 0)
+        if pid <= 0:
+            return False
         os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
+    except (ValueError, ProcessLookupError, OverflowError):
+        return False  # nothing was started, or it is gone
     except PermissionError:
         pass
+    # The id may belong to a later process by now. When that is unclear, the run counts as alive.
     now = process_started(pid)
-    return not (started and now) or started == now
+    return not started or now is None or abs(now - started) <= 2  # ps can be a second off on Linux
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,17 +178,19 @@ def run_command(
     timeout: Optional[float] = None,
     lock: Optional[RunLock] = None,
     stop: Optional[StopSignals] = None,
-    on_start: Optional[Callable[[int, str], None]] = None,
     grace: float = STOP_GRACE,
 ) -> CommandResult:
     """Run ``argv`` to the end. Its output goes wherever ours goes."""
     begun = time.monotonic()
     if stop is not None and stop.signum is not None:
         return CommandResult(None, 0.0, "stopped before it started", stop.signum)
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        # Python would report 0 for every child, whatever happened to it.
+        return CommandResult(None, 0.0, "could not start: SIGCHLD is ignored, so the exit code would be lost")
     try:
         proc = subprocess.Popen(list(argv), cwd=cwd, stdin=subprocess.DEVNULL, start_new_session=True,
-                                pass_fds=(lock.fd,) if lock else ())
-    except (OSError, ValueError) as exc:
+                                pass_fds=(lock.fd,) if lock else (), preexec_fn=lock.note_own_pid if lock else None)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return CommandResult(None, time.monotonic() - begun, "could not start: {}".format(exc))
 
     done_read, done_write = os.pipe()
@@ -196,8 +204,8 @@ def run_command(
     stopped_by = None
     error = ""
     try:
-        if on_start is not None:
-            on_start(proc.pid, process_started(proc.pid))
+        if lock is not None:
+            lock.note_start_time(proc.pid)
         waiting = [done_read] + ([stop] if stop is not None else [])
         ready, _, _ = select.select(waiting, [], [], timeout)
         if done_read not in ready:

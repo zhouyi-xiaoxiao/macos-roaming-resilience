@@ -13,7 +13,7 @@ from typing import Callable, Iterable, Iterator, Optional, Sequence
 
 from .files import set_aside, write_json
 from .probe import ProbeResult
-from .process import CommandResult, RunLock, StopSignals, checked_run, run_command, run_is_alive
+from .process import CommandResult, RunLock, StopSignals, checked_lock_name, run_command, run_is_alive
 
 
 class NetworkState(str, enum.Enum):
@@ -62,9 +62,8 @@ class CommandHook:
     def __call__(self, _result: ProbeResult) -> None:
         self.run()
 
-    def run(self, lock: Optional[RunLock] = None, on_start: Optional[Callable[[int, str], None]] = None) -> CommandResult:
-        result = run_command(self.argv, timeout=self.timeout, lock=lock, stop=self.stop, on_start=on_start,
-                             grace=ACTION_STOP_GRACE)
+    def run(self, lock: Optional[RunLock] = None) -> CommandResult:
+        result = run_command(self.argv, timeout=self.timeout, lock=lock, stop=self.stop, grace=ACTION_STOP_GRACE)
         if result.stopped_by is not None:
             raise ActionStopped(result.error)
         if not result.ok:
@@ -115,7 +114,7 @@ class NetworkGuardian:
         self._hook_failures = 0
         self._pending = False
         self._hooks_used = False
-        self._running: Optional[dict[str, object]] = None
+        self._running: Optional[str] = None  # lock file of an action that has not been seen to end
 
     def _read_state(self) -> None:
         data = json.loads(self.state_path.read_bytes().decode("utf-8"))
@@ -123,8 +122,7 @@ class NetworkGuardian:
             raise ValueError("not a JSON object")
         running = data.get("running_action")
         if running is not None:
-            name, pid = checked_run(running["lock"], running.get("pid"))
-            running = {"lock": name, "pid": pid, "pid_started": str(running.get("pid_started") or "")}
+            running = checked_lock_name(running)
         last = data.get("last_hook_at")
         fields = (NetworkState(str(data.get("state", "unknown"))), int(data.get("online_streak", 0)),
                   int(data.get("offline_streak", 0)), float(last) if last else None, int(data.get("hook_failures", 0)),
@@ -192,18 +190,6 @@ class NetworkGuardian:
             return self.state
         return NetworkState.INET_ONLY
 
-    def _previous_action_alive(self) -> bool:
-        if self._running is None:
-            return False
-        path = self.state_path.with_name(str(self._running["lock"]))
-        return run_is_alive(path, self._running["pid"], str(self._running["pid_started"]))  # type: ignore[arg-type]
-
-    def _forget_running(self) -> None:
-        if self._running is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(self.state_path.with_name(str(self._running["lock"])))
-        self._running = None
-
     def _count_failure(self) -> str:
         self._hook_failures += 1
         if self._hook_failures >= self.config.failure_budget:
@@ -214,12 +200,15 @@ class NetworkGuardian:
     def _run_due_hooks(self, result: ProbeResult, dry_run: bool) -> list[str]:
         self.last_action = "none"
         if self._running is not None:
-            if self._previous_action_alive():
+            lock_path = self.state_path.with_name(self._running)
+            if run_is_alive(lock_path):
                 self.last_action = "still-running"
                 return ["still-running"]
             if not dry_run:
                 # The guardian died while the action ran, so its result is unknown.
-                self._forget_running()
+                with contextlib.suppress(OSError):
+                    os.unlink(lock_path)
+                self._running = None
                 if self._pending and self._count_failure() == "gave-up":
                     self.last_action = "gave-up"
                     return ["the last action ended without a result", "failure-budget"]
@@ -241,13 +230,8 @@ class NetworkGuardian:
 
     def _run_hooks(self, result: ProbeResult, now: float) -> list[str]:
         lock = RunLock.beside(self.state_path)
-        self._running = {"lock": lock.path.name, "pid": None, "pid_started": ""}
+        self._running = lock.path.name
         self._last_hook_at = now
-
-        def on_start(pid: int, started: str) -> None:
-            self._running = {"lock": lock.path.name, "pid": pid, "pid_started": started}
-            self._save_state()
-
         failures: list[str] = []
         stopped = False
         try:
@@ -256,7 +240,7 @@ class NetworkGuardian:
             for hook in self.hooks:
                 try:
                     if isinstance(hook, CommandHook):
-                        hook.run(lock, on_start)
+                        hook.run(lock)
                     else:
                         hook(result)
                 except ActionStopped as exc:

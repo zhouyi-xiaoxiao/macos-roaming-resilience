@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "examples"))
 from fake_network import FakeNetwork  # noqa: E402,F401
 
 PY = sys.executable
-WAIT = 60.0  # generous: only reached when something is broken
+WAIT = 180.0  # generous, for busy machines: only reached when something is broken
 
 
 def cli_argv(*args):
@@ -52,7 +52,7 @@ def kill_only(proc):
 
 def until(path):
     """Python source that waits for a file, so tests do not depend on sleep lengths."""
-    return "\nfor _ in range(6000):\n    import os\n    if os.path.exists({!r}): break\n    time.sleep(0.02)\n".format(str(path))
+    return "\nfor _ in range(30000):\n    import os\n    if os.path.exists({!r}): break\n    time.sleep(0.02)\n".format(str(path))
 
 
 def wait_for(predicate, message="condition", timeout=WAIT):
@@ -65,11 +65,29 @@ def wait_for(predicate, message="condition", timeout=WAIT):
     raise AssertionError("timed out waiting for " + message)
 
 
+def gone(pid):
+    """True once the process has ended and has been collected by its parent, or by init."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
 def lines(path):
     try:
         return pathlib.Path(path).read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
+
+
+def child_pid(lock_path):
+    """Process id in a run's lock file, once the start time is there too."""
+    try:
+        noted = pathlib.Path(lock_path).read_text(encoding="ascii").split("\n")
+    except OSError:
+        return None
+    return int(noted[0]) if len(noted) > 2 else None
 
 
 def read_json(path):
