@@ -1,5 +1,6 @@
 import tests
 import socket
+import threading
 import unittest
 from unittest import mock
 
@@ -48,3 +49,22 @@ class ProbeTests(unittest.TestCase):
         http.assert_not_called()
         self.assertEqual(result.state, "offline")
         self.assertEqual(result.error, "down")
+
+    def test_reply_that_is_not_http_is_not_online(self):
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def answer():
+            conn, _ = server.accept()
+            conn.recv(1024)
+            conn.sendall(b"<html>please log in</html>\r\n\r\n")
+            conn.close()
+        threading.Thread(target=answer, daemon=True).start()
+        probe = ConnectivityProbe(http_url="http://127.0.0.1:{}/".format(server.getsockname()[1]), timeout=5)
+        ok, error = probe.check_http()
+        self.assertFalse(ok)
+        self.assertTrue(error)
+
+    def test_dns_check_can_be_switched_off(self):
+        with mock.patch("socket.getaddrinfo", side_effect=AssertionError("looked up")):
+            self.assertFalse(ConnectivityProbe(dns_host=None).check_dns())

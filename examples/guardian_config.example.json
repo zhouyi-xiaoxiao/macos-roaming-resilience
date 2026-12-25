@@ -4,5 +4,21 @@
   "hook_cooldown": 300,
   "failure_budget": 3,
   "lock_path": "~/.local/state/macos-roaming-resilience/guardian.lock",
-  "state_path": "~/.local/state/macos-roaming-resilience/guardian.json"
+  "state_path": "~/.local/state/macos-roaming-resilience/guardian.json",
+  "interval": 30,
+  "on_recover": [
+    "resume-supervisor",
+    "resume",
+    "demo-job",
+    "--if-needed"
+  ],
+  "probe": {
+    "dns_host": "example.com",
+    "tcp_host": "example.com",
+    "tcp_port": 443,
+    "http_url": "https://www.gstatic.com/generate_204",
+    "http_statuses": [
+      204
+    ]
+  }
 }

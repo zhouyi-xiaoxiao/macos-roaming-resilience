@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "macos-roaming-resilience"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency network roaming and interrupted-work resilience tools"
 readme = "README.md"
 requires-python = ">=3.9"

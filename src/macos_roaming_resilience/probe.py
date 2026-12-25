@@ -39,7 +39,7 @@ class ConnectivityProbe:
     def __init__(
         self,
         *,
-        dns_host: str = "example.com",
+        dns_host: Optional[str] = "example.com",
         tcp_host: str = "example.com",
         tcp_port: int = 443,
         http_url: str = "https://www.gstatic.com/generate_204",
@@ -61,6 +61,9 @@ class ConnectivityProbe:
         return [(family, sockaddr) for family, _kind, _proto, _canon, sockaddr in infos]
 
     def check_dns(self) -> bool:
+        """Resolve ``dns_host``; None skips the check and counts as no evidence."""
+        if self.dns_host is None:
+            return False
         try:
             self._addresses(self.dns_host, 443)
             return True
@@ -97,12 +100,13 @@ class ConnectivityProbe:
             path += "?" + parsed.query
         conn = conn_cls(parsed.hostname, port, timeout=self.timeout)
         try:
-            conn.request("GET", path, headers={"User-Agent": "macos-roaming-resilience/0.1"})
+            conn.request("GET", path, headers={"User-Agent": "macos-roaming-resilience/0.2"})
             response = conn.getresponse()
             ok = response.status in self.http_statuses
             return ok, "" if ok else "HTTP status {}".format(response.status)
-        except (OSError, ValueError) as exc:
-            return False, str(exc)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            # A captive portal may answer with something that is not HTTP at all.
+            return False, str(exc) or type(exc).__name__
         finally:
             conn.close()
 
